@@ -349,10 +349,15 @@ export const make = (id: Environment.ID): Interface => {
         Deferred.doneUnsafe(process.started, Effect.succeed(message.pid))
         return
       case "failed":
-        // A refused start never ran, and a refused attach means the worker no longer has the process. A refused kill
+        // A refused start never ran. A refused attach can leave the process running on the worker, for one whose
+        // offline output outgrew its buffer, so it is killed and released before nothing tracks it. A refused kill
         // changes nothing: the exit still arrives through the attach, or the attach is refused too.
         if (message.request === "start") gone(message.id, process, new Error(message.message))
-        if (message.request === "attach") gone(message.id, process, new ProcessLost({ machine: id, restarted: false }))
+        if (message.request === "attach") {
+          current.send({ type: "kill", id: message.id, signal: "SIGKILL" })
+          current.send({ type: "release", id: message.id })
+          gone(message.id, process, new ProcessLost({ machine: id, restarted: false }))
+        }
         return
       case "output": {
         // A chunk past what was delivered follows a lost one; the exit's byte count attaches again from the gap.

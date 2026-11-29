@@ -389,6 +389,8 @@ describe("machine driver", () => {
       yield* worker.restore
       expect(cause(yield* handle.exitCode.pipe(Effect.flip))).toBeInstanceOf(Machine.ProcessLost)
       expect(cause(yield* Stream.runDrain(handle.all).pipe(Effect.flip))).toBeInstanceOf(Machine.ProcessLost)
+      expect(count(worker.received, "kill")).toBe(1)
+      expect(count(worker.received, "release")).toBe(1)
     }),
   )
 
