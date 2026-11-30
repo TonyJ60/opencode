@@ -2787,6 +2787,7 @@ export type ConfigEntry =
           opencode_api?: boolean
           mcp_skills?: boolean
           compaction_jobs?: boolean
+          interrupt_cascade?: boolean
           sqlite_fts?: boolean
           browser_stream_tunnel?: boolean
           video_generate?: boolean | { model?: string | { providerID: string; model: string; variant?: string } }
