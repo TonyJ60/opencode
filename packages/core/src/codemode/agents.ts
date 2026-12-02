@@ -117,25 +117,34 @@ export const node = makeLocationNode({ service: Service, layer, deps: [] })
 export const unavailable = Service.of({ register: () => Effect.void, current: Effect.succeed(undefined) })
 
 // prettier-ignore
+const llm = `- \`await llm(prompt, { schema?, system?, model?, effort?, label?, retries? })\` makes one fast model call with no tools and no history (defaults to low reasoning effort). Use it whenever the script already has the text to classify, extract, summarize or verify.`
+
+// prettier-ignore
 const guide = `## agent() and llm() in Code Mode
 
 Scripts you run with \`execute\` also have these globals:
 - \`await agent(prompt, { schema?, agent?, model?, effort?, label?, retries? })\` starts a subagent (default \`"general"\`, use \`"explore"\` for read-only work) in its own child session, waits for it, and returns its final text — or a value checked against \`schema\` (a JSON Schema object).
-- \`await llm(prompt, { schema?, system?, model?, effort?, label?, retries? })\` makes one fast model call with no tools and no history (defaults to low reasoning effort). Use it whenever the script already has the text to classify, extract, summarize or verify.
+${llm}
 
 For speed, put scouting, per-item pipelining (\`Promise.all(items.map(async (item) => { const a = await ...; const b = a.flagged ? await ... : null; return ... }))\`), and writing final files in ONE \`execute\` call instead of bouncing intermediate results back to the main session between turns. Read small shared files once in the script and include them in prompts instead of having every worker re-read them. Pass \`effort: "low"\` to \`agent()\` for mechanical stages; omit or pass \`"high"\` for harder reasoning. After any usage/rate limit, no more calls start.
 
 Each \`agent()\` is a full subagent run. Start agents only when the user asks for parallel agents, multi-agent work or a workflow; otherwise describe what a script would do and ask. Load the \`codemode-agents\` skill only if you need advanced multi-stage patterns.`
 
+// prettier-ignore
+const llmGuide = `## llm() in Code Mode
+
+Scripts you run with \`execute\` also have this global:
+${llm}`
+
 const instructionsKey = Instructions.Key.make("core/codemode-agents")
 const instructionsCodec = Schema.toCodecJson(Schema.String)
 
-/** The short guide to agent() and llm(), sent while the session's Code Mode has them. */
-export const instructions = (enabled: boolean): Instructions.List =>
+/** The short guide to agent() and llm(), sent while the session's Code Mode has them. Without `agents`, only llm(). */
+export const instructions = (enabled: boolean, agents: boolean): Instructions.List =>
   Instructions.make({
     key: instructionsKey,
     codec: instructionsCodec,
-    read: Effect.succeed(enabled ? guide : Instructions.removed),
+    read: Effect.succeed(enabled ? (agents ? guide : llmGuide) : Instructions.removed),
     render: {
       initial: (text) => text,
       changed: (previous, current) => (previous === current ? undefined : current),
