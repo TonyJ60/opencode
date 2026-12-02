@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { authFromToken, authTokenFromCredentials, createApiForServer, fileStreamUrl } from "./api"
+import { authFromToken, authTokenFromCredentials, createApiForServer, fileStreamUrl, serverRequestHeaders } from "./api"
 
 test.each([
   [btoa("opencode:secret"), { password: "secret" }],
@@ -19,9 +19,29 @@ test("authTokenFromCredentials ignores usernames in legacy saved credentials", (
 test("fileStreamUrl never puts a credential in a media URL", () => {
   const input = { path: "clips/final cut.mp4", directory: "/work/app" }
   expect(fileStreamUrl({ url: "http://127.0.0.1:4096", password: "secret" }, input)).toBeUndefined()
+  expect(
+    fileStreamUrl({ url: "http://127.0.0.1:4096", headers: [{ name: "X-Api-Key", value: "key" }] }, input),
+  ).toBeUndefined()
+  expect(fileStreamUrl({ url: "http://127.0.0.1:4096", headers: [{ name: "", value: "" }] }, input)).toBe(
+    "http://127.0.0.1:4096/api/fs/read/clips/final%20cut.mp4?location%5Bdirectory%5D=%2Fwork%2Fapp",
+  )
   expect(fileStreamUrl({ url: "http://127.0.0.1:4096" }, input)).toBe(
     "http://127.0.0.1:4096/api/fs/read/clips/final%20cut.mp4?location%5Bdirectory%5D=%2Fwork%2Fapp",
   )
+})
+
+test("a saved header replaces Basic auth regardless of case, and unsendable rows are dropped", () => {
+  expect(
+    serverRequestHeaders({
+      password: "secret",
+      headers: [
+        { name: "authorization", value: "Bearer token" },
+        { name: "Cookie", value: "secret" },
+        { name: "X-Api-Key", value: "first" },
+        { name: "x-api-key", value: "last" },
+      ],
+    }),
+  ).toEqual({ authorization: "Bearer token", "x-api-key": "last" })
 })
 
 test("saved headers are sent, and an explicit Authorization wins over the password", async () => {
