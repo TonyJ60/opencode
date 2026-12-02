@@ -1,7 +1,7 @@
 export * as Session from "./session.js"
 export * from "./session/schema.js"
 
-import { DateTime, Effect, Layer, Context, Option, Stream } from "effect"
+import { Cause, DateTime, Effect, Layer, Context, Option, Stream } from "effect"
 import { LLMClient } from "@opencode/ai/effect"
 import { ListAnchor, ListCursor, ListFilter } from "@opencode/schema/session"
 import { and, desc, eq } from "drizzle-orm"
@@ -24,6 +24,7 @@ import { RelativePath } from "./schema.js"
 import { Agent } from "@opencode/schema/agent"
 import type { Permission } from "@opencode/schema/permission"
 import { App } from "./app.js"
+import { Flag } from "./flag.js"
 import { Slug } from "./util/slug.js"
 import path from "path"
 import { SessionRunner } from "./session/runner/index.js"
@@ -89,6 +90,9 @@ export type ListInput = SessionStore.ListInput
 
 const DefaultListLimit = 50
 
+/** How deep `Session.interrupt` walks a Session tree when it cascades into subagents. */
+const MaxStopDepth = 4
+
 type CreateBaseInput = {
   id?: SessionSchema.ID
   title?: string
@@ -103,6 +107,18 @@ type CreateInput = CreateBaseInput &
   ({ location: Location.Ref; parentID?: never } | { parentID: SessionSchema.ID; location?: never })
 
 type CompactInput = Parameters<Session.Handle["compact"]>[0] & { sessionID: SessionSchema.ID }
+
+/**
+ * Options for `Session.interrupt`.
+ *
+ * `cascade` also stops the background work this Session started — its subagents' executions and the jobs
+ * running in its tree — so stopped work stays stopped across a service restart. It defaults to the
+ * `interrupt_cascade` flag as the Session's own location configures it.
+ */
+export type InterruptOptions = {
+  readonly resume?: boolean
+  readonly cascade?: boolean
+}
 
 type ForkInput = {
   sessionID: SessionSchema.ID
@@ -256,7 +272,7 @@ export interface Interface {
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   readonly background: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly resume: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError | SessionRunner.RunError>
-  readonly interrupt: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
+  readonly interrupt: (sessionID: SessionSchema.ID, options?: InterruptOptions) => Effect.Effect<boolean>
   readonly synthetic: (
     input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },
   ) => ReturnType<Session.Handle["synthetic"]>
@@ -299,6 +315,45 @@ const layer = Layer.effect(
     const mediaBlob = (session: SessionSchema.Info) => SessionBlob.enabledFor(instances, session)
     const isDurableSessionEvent = (item: Bus.LogItem): item is SessionEvent.DurableEvent =>
       Object.hasOwn(SessionEvent.Durable.cases, item.type)
+
+    // An experimental flag as `session`'s own location configures it. A location that can't boot or load its
+    // config surfaces as defects too, so a broken location never fails the caller.
+    const locationFlag = (session: SessionSchema.Info, key: Flag.Key) =>
+      Flag.enabled(key).pipe(
+        instances.provide(session),
+        Effect.catchCause((cause) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.failCause(Cause.fromReasons<never>(cause.reasons.filter(Cause.isInterruptReason)))
+            : Effect.logWarning(`could not resolve experimental.${key}`, { sessionID: session.id, cause }).pipe(
+                Effect.as(false),
+              ),
+        ),
+      )
+
+    /**
+     * Stops the background work below `sessionID`: each descendant's execution, and the jobs whose rows are
+     * keyed by any Session in the tree. A running child keeps its execution claim, and the next server start
+     * resumes it, so leaving the tree running makes an interrupted subagent come back after a restart.
+     * Descendants settle before the Session itself is interrupted, so their cancellation reports land while
+     * the parent is still active.
+     */
+    const stopTree: (sessionID: SessionSchema.ID, depth: number) => Effect.Effect<void> = Effect.fn(
+      "Session.stopTree",
+    )(function* (sessionID: SessionSchema.ID, depth: number) {
+      if (depth >= MaxStopDepth) return
+      yield* jobs.cancelSession(sessionID)
+      const children = yield* store.list({ parentID: sessionID })
+      yield* Effect.forEach(
+        children,
+        (child) =>
+          Effect.gen(function* () {
+            yield* execution.interrupt(child.id)
+            yield* execution.awaitIdle(child.id)
+            yield* stopTree(child.id, depth + 1)
+          }),
+        { concurrency: 1, discard: true },
+      )
+    })
 
     const result = Service.of({
       create: Effect.fn("Session.create")(function* (input) {
@@ -568,7 +623,12 @@ const layer = Layer.effect(
       }),
       resume: (sessionID) => sessions.forSession(sessionID).resume(),
       synthetic: (input) => sessions.forSession(input.sessionID).synthetic(input),
-      interrupt: (sessionID, options) => sessions.forSession(sessionID).interrupt(options),
+      interrupt: Effect.fn("Session.interrupt")(function* (sessionID, options) {
+        const session = yield* store.get(sessionID)
+        const cascade = options?.cascade ?? (session ? yield* locationFlag(session, "interrupt_cascade") : false)
+        if (cascade) yield* stopTree(sessionID, 0)
+        return yield* sessions.forSession(sessionID).interrupt({ resume: options?.resume })
+      }),
       revert: {
         stage: (input) => sessions.forSession(input.sessionID).revert.stage(input),
         clear: (sessionID) => sessions.forSession(sessionID).revert.clear(),
