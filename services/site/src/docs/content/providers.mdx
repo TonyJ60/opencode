@@ -600,6 +600,83 @@ LM Studio discovers language models from `/api/v1/models`. vLLM checks `/health`
 discovery cannot infer tool support, so discovered vLLM models start with tools disabled. For another OpenAI-compatible
 runtime, use the [custom provider](#custom) recipe and list its models explicitly.
 
+## QVAC
+
+[QVAC](https://qvac.tether.io) runs open models on your own machine. Add the
+[`@qvac/opencode-plugin`](https://www.npmjs.com/package/@qvac/opencode-plugin) plugin to a project and OpenCode starts
+a local QVAC server, adds the `qvac` provider, and selects `qvac/qwen3.5-9b`. The first run downloads the model.
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["@qvac/opencode-plugin"],
+}
+```
+
+Pick another model with the plugin's `model` option, such as `gpt-oss-20b` or `qwen3.5-4b`.
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [{ "package": "@qvac/opencode-plugin", "options": { "model": "gpt-oss-20b" } }],
+}
+```
+
+To run the server yourself, declare a model alias in `qvac.config.json` and start it with the
+[QVAC CLI](https://www.npmjs.com/package/@qvac/cli). It listens on `http://127.0.0.1:11435` by default.
+
+```json title="qvac.config.json"
+{
+  "serve": {
+    "models": {
+      "qwen3.5-9b": {
+        "model": "QWEN3_5_9B_MULTIMODAL_Q4_K_M",
+        "default": true,
+        "config": { "ctx_size": 32768, "tools": true }
+      }
+    }
+  }
+}
+```
+
+```bash
+npx @qvac/cli serve --openai
+```
+
+`tools: true` enables tool calling, and agent prompts need a large `ctx_size`. Point the `qvac` provider at the
+OpenAI-compatible runtime and list the alias as a model.
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "qvac/qwen3.5-9b",
+  "providers": {
+    "qvac": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:11435/v1" },
+      "models": {
+        "qwen3.5-9b": { "name": "Qwen3.5 9B", "limit": { "context": 32768 } },
+        "qwen3.5-9b-fast": {
+          "modelID": "qwen3.5-9b",
+          "name": "Qwen3.5 9B (no reasoning)",
+          "limit": { "context": 32768 },
+          "body": { "reasoning_budget": 0 },
+        },
+      },
+    },
+  },
+  "agents": {
+    "title": { "model": "qvac/qwen3.5-9b-fast" },
+  },
+}
+```
+
+QVAC runs one request per model at a time. Reasoning models can spend minutes on a session title and delay the first
+response, so `qwen3.5-9b-fast` sends the same model `reasoning_budget: 0` for the hidden `title` agent.
+
+Then connect QVAC with `/connect` or `QVAC_API_KEY`. Without `--api-key`, a loopback server accepts any key; if you
+start it with `--api-key`, use the same value.
+
 ## Gateways
 
 OpenRouter uses its native runtime and catalog. Provide `OPENROUTER_API_KEY` to the OpenCode server or connect an
