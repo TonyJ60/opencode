@@ -508,6 +508,7 @@ export const Plugin = {
                       // hooks run. A hook may move the directory; today that cannot change the environment.
                       environment: target.environment,
                       timeout,
+                      startupTimeoutOnly: timeoutBackgrounds,
                       shell: yield* compatibleShell,
                       // The call in the transcript that started the command, so clients can tell whose it is.
                       metadata: {
@@ -532,8 +533,6 @@ export const Plugin = {
                         finalTimeout = yield* restore(
                           Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart),
                         )
-                        // A direct foreground timeout moves the command to the background instead of stopping it.
-                        if (timeoutBackgrounds) invocation.timeout = 0
                       }),
                   )
                   yield* context.progress({ shellID: info.id })

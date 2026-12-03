@@ -68,6 +68,8 @@ export type ToolCall = typeof ToolCall.Type
 
 type CreateInput = Shell.CreateInput & {
   shell?: string
+  // The caller owns timing after startup, such as when a foreground command can move to the background.
+  startupTimeoutOnly?: boolean
   toolCall?: ToolCall
   // A call waits on the command; a restart moves it to the background and drops its timeout deadline.
   waited?: boolean
@@ -119,6 +121,7 @@ type RunCreateInput = {
   readonly args: readonly string[]
   readonly env: Readonly<Record<string, string>>
   readonly timeout: number
+  readonly startupTimeout: number
   readonly toolCall: ToolCall | undefined
   readonly waited: boolean
   readonly outputPath: string
@@ -917,7 +920,8 @@ const layer = () =>
           env: Object.fromEntries(
             Object.entries(invocation.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
           ),
-          timeout: invocation.timeout,
+          timeout: input.startupTimeoutOnly ? 0 : invocation.timeout,
+          startupTimeout: invocation.timeout,
           toolCall: input.toolCall,
           waited: input.waited === true,
           outputPath: storagePath,
@@ -1081,7 +1085,13 @@ const spawnProcess = Effect.fnUntraced(function* (
                   forceKillAfter: STOP_GRACE,
                 }),
               )
-              .pipe(Effect.mapError((cause) => new AppProcess.AppProcessError({ command: input.info.command, cause })))
+              .pipe(
+                // The running-command timer starts after the process handle is ready.
+                Effect.timeout(
+                  input.startupTimeout === 0 ? Duration.infinity : Duration.millis(input.startupTimeout),
+                ),
+                Effect.mapError((cause) => new AppProcess.AppProcessError({ command: input.info.command, cause })),
+              )
 
             const capture = yield* ShellCapture.createCapture(
               input.target,
