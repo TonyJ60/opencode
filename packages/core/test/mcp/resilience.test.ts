@@ -15,10 +15,8 @@ import { DIRECTORIES, remote, stdio, until, world, type Place } from "./harness"
 const it = testEffect(Layer.empty)
 const config = new ConfigMCP.Local({ type: "local", command: ["fake-mcp"], protocol: "legacy" })
 
-const open = (fake: ReturnType<typeof fakeStdio>, flags = "mcp_resilience") =>
-  world.pipe(
-    Effect.flatMap((world) => world.open({ servers: { fixture: config }, environment: fake.environment, flags })),
-  )
+const open = (fake: ReturnType<typeof fakeStdio>) =>
+  world.pipe(Effect.flatMap((world) => world.open({ servers: { fixture: config }, environment: fake.environment })))
 const echo = (place: Place) => place.mcp.callTool({ server: "fixture", name: "echo" })
 
 describe("MCP reconnect", () => {
@@ -140,19 +138,6 @@ describe("MCP reconnect", () => {
     }),
   )
 
-  it.effect("drops tools after a process exits when the flag is off", () =>
-    Effect.gen(function* () {
-      const fake = fakeStdio()
-      const place = yield* open(fake, "-mcp_resilience")
-      yield* place.settled("fixture")
-      fake.state.exit(1)
-      yield* until("the failed connection", place.status("fixture"), (status) => status?.status === "failed")
-      expect(yield* place.mcp.tools()).toEqual([])
-      yield* echo(place).pipe(Effect.flip)
-      expect(fake.state.spawns).toBe(1)
-    }),
-  )
-
   it.effect("keeps tools through needs_auth and waits for a credential change", () =>
     Effect.gen(function* () {
       const denied = { value: false }
@@ -165,7 +150,6 @@ describe("MCP reconnect", () => {
       })
       const place = yield* (yield* world).open({
         servers: { fixture: remote(server.url, { oauth: undefined }) },
-        flags: "mcp_resilience",
       })
       yield* place.settled("fixture")
       yield* echo(place)
@@ -195,7 +179,6 @@ describe("MCP reconnect", () => {
       )
       const place = yield* (yield* world).open({
         servers: { fixture: remote(server.url) },
-        flags: "mcp_skills,mcp_resilience",
       })
       yield* place.settled("fixture")
       yield* until("the skills listing", place.skills.list(), (skills) => skills.length > 0)
@@ -215,7 +198,6 @@ describe("MCP reconnect", () => {
       const server = yield* serve({ era: "legacy" })
       const place = yield* (yield* world).open({
         servers: { fixture: remote(server.url, { pool: true }) },
-        flags: "mcp_resilience",
       })
       yield* place.settled("fixture")
 
@@ -231,8 +213,8 @@ describe("MCP reconnect", () => {
       const tmp = yield* tmpdirScoped()
       const config = stdio({ era: "modern" }, { pool: true, pids: path.join(tmp.path, "pids"), cwd: DIRECTORIES[0] })
       const places = yield* world
-      const a = yield* places.open({ directory: DIRECTORIES[0], servers: { fixture: config }, flags: "mcp_resilience" })
-      const b = yield* places.open({ directory: DIRECTORIES[1], servers: { fixture: config }, flags: "mcp_resilience" })
+      const a = yield* places.open({ directory: DIRECTORIES[0], servers: { fixture: config } })
+      const b = yield* places.open({ directory: DIRECTORIES[1], servers: { fixture: config } })
       for (const place of [a, b]) yield* place.settled("fixture")
       const instructions = yield* a.mcp.instructions()
       expect(instructions.length).toBeGreaterThan(0)
@@ -288,7 +270,6 @@ describe("MCP reconnect", () => {
       const server = yield* serve({ era: "modern" })
       const place = yield* (yield* world).open({
         servers: { fixture: remote(server.url, { pool: true }) },
-        flags: "mcp_resilience",
       })
       yield* place.settled("fixture")
 
@@ -302,7 +283,6 @@ describe("MCP reconnect", () => {
       const server = yield* serve({ era: "legacy" })
       const place = yield* (yield* world).open({
         servers: { fixture: remote(server.url) },
-        flags: "mcp_resilience",
       })
       yield* place.settled("fixture")
       const [expiredSession] = server.seen.sessions
