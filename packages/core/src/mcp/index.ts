@@ -319,7 +319,8 @@ export interface Interface extends State.Transformable<Editor> {
   readonly tools: () => Effect.Effect<Tool[]>
   /**
    * Waits for servers that are still connecting, each until it settles or until its startup grace
-   * window ends. Servers past their window never wait.
+   * window ends. Servers past their window never wait. Also starts, without waiting for, a reconnect of
+   * each failed server whose retry backoff is due.
    */
   readonly awaitStartup: () => Effect.Effect<void>
   readonly callTool: (input: {
@@ -734,8 +735,8 @@ export const layer = (options?: Options) =>
         )
       })
 
-      // Reconnect only when a request needs the server. The caller holds the server lock, so concurrent requests
-      // share one attempt; a failed attempt leaves its backoff in place for the others to observe.
+      // Reconnect only when a request or a model step needs the server. The caller holds the server lock, so
+      // concurrent requests share one attempt; a failed attempt leaves its backoff in place for the others to observe.
       const revive = Effect.fnUntraced(function* (entry: ServerEntry) {
         if (!entry.retry || entry.connection.client) return
         if ((yield* Clock.currentTimeMillis) < entry.retry.retryAt) return
@@ -963,16 +964,17 @@ export const layer = (options?: Options) =>
             }),
             failed: (failure) =>
               Effect.gen(function* () {
+                // A failed start backs off and retries on demand even with no tools to show, such as a first
+                // start with no saved listing. A config that doesn't parse can't succeed on retry.
+                entry.retry =
+                  resilient && failure.status === "failed" && Result.isSuccess(entry.target)
+                    ? McpResilience.nextRetry(entry.retry, yield* Clock.currentTimeMillis)
+                    : undefined
                 if (entry.retained) {
-                  entry.retry =
-                    failure.status === "failed"
-                      ? McpResilience.nextRetry(entry.retry, yield* Clock.currentTimeMillis)
-                      : undefined
                   advance(entry, { _tag: "Failed", failure })
                   yield* Effect.logWarning("mcp reconnect failed", { server: name, error: failure.error })
                   return yield* bus.publish(McpEvent.StatusChanged, { server: name })
                 }
-                entry.retry = undefined
                 advance(entry, { _tag: "Failed", failure })
                 yield* Effect.logWarning("mcp connect failed", { server: name, status: failure })
                 yield* bus.publish(McpEvent.StatusChanged, { server: name })
@@ -1387,10 +1389,17 @@ export const layer = (options?: Options) =>
         }),
         awaitStartup: Effect.fn("MCP.awaitStartup")(function* () {
           const now = yield* Clock.currentTimeMillis
+          // A failed server with no tools to show never gets a call, so a step that reads the catalog revives
+          // servers whose backoff is due. The step doesn't wait for it; their tools arrive with ToolsChanged.
+          for (const [name, entry] of entries) {
+            if (entry.phase._tag === "Failed" && entry.retry && entry.retry.retryAt <= now)
+              fork(revive(entry).pipe(locks.withLock(name)))
+          }
           yield* Effect.all(
             Array.from(entries.values()).flatMap((entry) => {
               const attempt = starting(entry.phase)
-              if (!attempt || entry.retained) return []
+              // Only first and requested starts hold the step, not an on-demand reconnect.
+              if (!attempt || entry.retained || entry.retry) return []
               const remaining = attempt.started + STARTUP_GRACE_MS - now
               return remaining > 0 ? [attempt.settled.await.pipe(Effect.raceFirst(Effect.sleep(remaining)))] : []
             }),

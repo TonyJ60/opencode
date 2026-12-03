@@ -110,6 +110,73 @@ describe("MCP reconnect", () => {
     }),
   )
 
+  it.effect("revives a failed first start on the next step once its backoff is due", () =>
+    Effect.gen(function* () {
+      const fake = fakeStdio()
+      fake.state.broken = "docker is not running"
+      const place = yield* open(fake)
+      expect((yield* place.settled("fixture")).status).toBe("failed")
+      expect(yield* place.mcp.tools()).toEqual([])
+      expect(fake.state.spawns).toBe(1)
+
+      fake.state.broken = undefined
+      yield* place.mcpTool.flush
+      yield* TestClock.adjust("999 millis")
+      yield* place.mcpTool.flush
+      expect(fake.state.spawns).toBe(1)
+
+      yield* TestClock.adjust("1 millis")
+      yield* place.mcpTool.flush
+      yield* until("the revived connection", place.status("fixture"), (status) => status?.status === "connected")
+      expect(fake.state.spawns).toBe(2)
+      expect((yield* place.mcp.tools()).map((tool) => tool.name)).toEqual(["echo"])
+    }),
+  )
+
+  it.effect("backs off step-time revives while the server stays down", () =>
+    Effect.gen(function* () {
+      const fake = fakeStdio()
+      fake.state.broken = "still down"
+      const place = yield* open(fake)
+      yield* place.settled("fixture")
+
+      yield* TestClock.adjust("1 second")
+      yield* place.mcpTool.flush
+      yield* until(
+        "the first revive",
+        Effect.sync(() => fake.state.spawns),
+        (spawns) => spawns === 2,
+      )
+      yield* until("the failed revive", place.status("fixture"), (status) => status?.status === "failed")
+
+      yield* place.mcpTool.flush
+      yield* TestClock.adjust("1999 millis")
+      yield* place.mcpTool.flush
+      expect(fake.state.spawns).toBe(2)
+
+      fake.state.broken = undefined
+      yield* TestClock.adjust("1 millis")
+      yield* place.mcpTool.flush
+      yield* until("the revived connection", place.status("fixture"), (status) => status?.status === "connected")
+      expect(fake.state.spawns).toBe(3)
+    }),
+  )
+
+  it.effect("does not revive a failed first start when the flag is off", () =>
+    Effect.gen(function* () {
+      const fake = fakeStdio()
+      fake.state.broken = "docker is not running"
+      const place = yield* open(fake, "-mcp_resilience")
+      expect((yield* place.settled("fixture")).status).toBe("failed")
+
+      fake.state.broken = undefined
+      yield* TestClock.adjust("1 minute")
+      yield* place.mcpTool.flush
+      yield* echo(place).pipe(Effect.flip)
+      expect(fake.state.spawns).toBe(1)
+    }),
+  )
+
   it.effect("drops retained tools on an explicit disconnect but not a manual reconnect", () =>
     Effect.gen(function* () {
       const fake = fakeStdio()
