@@ -1,18 +1,22 @@
 export * as SessionBlob from "./blob.js"
 
 import { createHash } from "node:crypto"
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises"
+import path from "node:path"
 import { and, eq, exists, gte, inArray, notExists, type SQL, sql } from "drizzle-orm"
 import { Cause, Context, Effect, Option, Schema } from "effect"
 import { map } from "effect/Array"
 import type { Attachment, FileAttachment } from "@opencode/schema/prompt"
 import type { Tool } from "@opencode/schema/tool"
+import { BlobStore } from "../blob-store.js"
+import { BlobV2Table } from "../blob-store/sql.js"
 import { DatabaseBatch } from "../database/batch.js"
 import type { Database } from "../database/database.js"
 import { Flag } from "../flag.js"
 import type { Instance } from "../instance/service.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
-import { BlobRefTable, BlobTable, SessionInboxTable, SessionMessageTable } from "./sql.js"
+import { BlobRefTable, SessionInboxTable, SessionMessageTable } from "./sql.js"
 import { SessionStored } from "./stored.js"
 
 type DatabaseService = Database.Interface["db"]
@@ -33,15 +37,28 @@ const toolItems = (part: Part): ReadonlyArray<Tool.Content> =>
 /** A stored row, one `session_part` row, or the `session_part` rows of one assistant message. */
 type Refs = MessageRow["data"] | InboxRow["payload"] | Part | { readonly content: ReadonlyArray<Part> }
 
-function collect(data: Refs, hashes: Set<string>) {
-  if ("files" in data)
-    for (const file of data.files ?? []) if (isFileRef(file)) hashes.add(SessionStored.refHash(file.uri))
+/** What a stored ref says about its file, used when a session needs its own blob row for it. */
+interface RefInfo {
+  readonly mime: string
+  readonly name?: string
+}
+
+function visit(data: Refs, use: (ref: { readonly uri: SessionStored.Ref } & RefInfo) => void) {
+  if ("files" in data) for (const file of data.files ?? []) if (isFileRef(file)) use(file)
   // A corrupt row's non-array content is left for decoding to reject.
   if ("content" in data && Array.isArray(data.content))
-    for (const part of data.content)
-      for (const item of toolItems(part)) if (isToolFileRef(item)) hashes.add(SessionStored.refHash(item.uri))
-  if ("type" in data && data.type === "tool")
-    for (const item of toolItems(data)) if (isToolFileRef(item)) hashes.add(SessionStored.refHash(item.uri))
+    for (const part of data.content) for (const item of toolItems(part)) if (isToolFileRef(item)) use(item)
+  if ("type" in data && data.type === "tool") for (const item of toolItems(data)) if (isToolFileRef(item)) use(item)
+}
+
+function collect(data: Refs, hashes: Set<string>) {
+  visit(data, (ref) => hashes.add(SessionStored.refHash(ref.uri)))
+}
+
+function refsOf(data: Refs) {
+  const refs = new Map<string, RefInfo>()
+  visit(data, (ref) => refs.set(SessionStored.refHash(ref.uri), { mime: ref.mime, name: ref.name }))
+  return refs
 }
 
 /** A ref whose blob is gone reads as this text, so clients and the model never see a bare ref. */
@@ -103,22 +120,61 @@ function rewriteInbox(row: InboxRow, file: (file: SessionStored.File) => Session
   return { ...row, payload: { ...payload, files: payload.files.map(file) } }
 }
 
+/**
+ * Base64 bytes by hash, most recently used last. History is re-read on every model step, so the same images would
+ * otherwise be read from disk and encoded again each time. Bytes under a hash never change, so entries never go stale.
+ */
+const cache = new Map<string, string>()
+const CACHE_LIMIT = 64 * 1024 * 1024
+const cached = { size: 0 }
+
+function remember(hash: string, data: string) {
+  cache.set(hash, data)
+  cached.size += data.length
+  for (const [oldest, value] of cache) {
+    if (cached.size <= CACHE_LIMIT) break
+    cache.delete(oldest)
+    cached.size -= value.length
+  }
+}
+
+/** The bytes of each hash some blob row still names and whose file is there; others read as unavailable. */
 const load = Effect.fnUntraced(function* (db: DatabaseService, hashes: ReadonlySet<string>) {
   const blobs = new Map<string, string>()
-  for (const batch of DatabaseBatch.batches([...hashes], 1)) {
-    const found = yield* db
-      .select({ hash: BlobTable.hash, data: BlobTable.data })
-      .from(BlobTable)
-      .where(inArray(BlobTable.hash, batch))
+  const store = yield* Effect.serviceOption(BlobStore.Service)
+  if (Option.isNone(store) || !store.value.supported) return blobs
+  const named = new Set<string>()
+  for (const batch of DatabaseBatch.batches([...hashes], 1))
+    for (const row of yield* db
+      .selectDistinct({ hash: BlobV2Table.hash })
+      .from(BlobV2Table)
+      .where(inArray(BlobV2Table.hash, batch))
       .all()
-      .pipe(Effect.orDie)
-    for (const blob of found) blobs.set(blob.hash, view(blob.data).toString("base64"))
-  }
+      .pipe(Effect.orDie))
+      named.add(row.hash)
+  yield* Effect.forEach(
+    named,
+    (hash) => {
+      const hit = cache.get(hash)
+      if (hit !== undefined) {
+        cache.delete(hash)
+        cache.set(hash, hit)
+        blobs.set(hash, hit)
+        return Effect.void
+      }
+      return Effect.promise(() => readFile(store.value.path(hash)).catch(() => undefined)).pipe(
+        Effect.map((bytes) => {
+          if (bytes === undefined) return
+          const data = bytes.toString("base64")
+          remember(hash, data)
+          blobs.set(hash, data)
+        }),
+      )
+    },
+    { concurrency: 8, discard: true },
+  )
   return blobs
 })
-
-const view = (data: Uint8Array) =>
-  Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength)
 
 /** Restores inline media for the refs in `session_message` rows. Rows without refs are returned untouched. */
 export const hydrate = Effect.fnUntraced(function* (db: DatabaseService, rows: ReadonlyArray<MessageRow>) {
@@ -170,23 +226,23 @@ export const keepInboxRefs = Effect.fnUntraced(function* (db: DatabaseService, r
   return { rows: rows.map((row) => rewriteInbox(row, keepFile(meta))), meta }
 })
 
+/** A blob row that some message or inbox row links to. */
+const referenced = exists(
+  sql`(select 1 from ${BlobRefTable} where ${BlobRefTable.blob_id} = ${BlobV2Table.id})`,
+)
+
 const loadMeta = Effect.fnUntraced(function* (db: DatabaseService, hashes: ReadonlySet<string>) {
   const meta = new Map<string, Meta>()
   for (const batch of DatabaseBatch.batches([...hashes], 1)) {
     const found = yield* db
-      .select({ hash: BlobTable.hash, bytes: BlobTable.bytes, width: BlobTable.width, height: BlobTable.height })
-      .from(BlobTable)
-      .where(
-        and(
-          inArray(BlobTable.hash, batch),
-          exists(
-            db
-              .select({ one: sql`1` })
-              .from(BlobRefTable)
-              .where(eq(BlobRefTable.hash, BlobTable.hash)),
-          ),
-        ),
-      )
+      .select({
+        hash: BlobV2Table.hash,
+        bytes: BlobV2Table.bytes,
+        width: BlobV2Table.width,
+        height: BlobV2Table.height,
+      })
+      .from(BlobV2Table)
+      .where(and(inArray(BlobV2Table.hash, batch), referenced))
       .all()
       .pipe(Effect.orDie)
     for (const { hash, ...rest } of found) meta.set(hash, rest)
@@ -224,23 +280,18 @@ export function describe(files: ReadonlyArray<Attachment>, meta: ReadonlyMap<str
  * message or inbox item still references is readable; an unreferenced one awaiting its sweep reads as missing.
  */
 export const read = Effect.fnUntraced(function* (db: DatabaseService, hash: string) {
+  const store = yield* Effect.serviceOption(BlobStore.Service)
+  if (Option.isNone(store) || !store.value.supported) return undefined
   const blob = yield* db
-    .select({ mime: BlobTable.mime, data: BlobTable.data })
-    .from(BlobTable)
-    .where(
-      and(
-        eq(BlobTable.hash, hash),
-        exists(
-          db
-            .select({ one: sql`1` })
-            .from(BlobRefTable)
-            .where(eq(BlobRefTable.hash, BlobTable.hash)),
-        ),
-      ),
-    )
+    .select({ mime: BlobV2Table.mime })
+    .from(BlobV2Table)
+    .where(and(eq(BlobV2Table.hash, hash), referenced))
+    .limit(1)
     .get()
     .pipe(Effect.orDie)
-  return blob && { mime: blob.mime, data: view(blob.data) }
+  if (blob === undefined) return undefined
+  const data = yield* Effect.promise(() => readFile(store.value.path(hash)).catch(() => undefined))
+  return data && { mime: blob.mime, data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }
 })
 
 /** A blob's hash is the lowercase hex SHA-256 of its raw bytes. */
@@ -254,15 +305,28 @@ export interface Owner {
 }
 
 /** Blobs taken out of one row, by hash. */
-type Pending = Map<string, typeof BlobTable.$inferInsert>
+type Pending = Map<string, Staged>
+
+/** Bytes taken out of a row, to be staged under their hash. */
+export interface Staged {
+  readonly hash: string
+  readonly mime: string
+  readonly bytes: number
+  readonly data: Buffer
+}
 type AssistantPart = SessionMessage.Assistant["content"][number]
 
 /** Reads the `media_blob` flag from the Flag.Service in scope on every call; without one, it is off. */
 export const enabled = Effect.gen(function* () {
   const flag = yield* Effect.serviceOption(Flag.Service)
-  if (Option.isNone(flag)) return false
+  if (Option.isNone(flag) || !(yield* supported)) return false
   return yield* flag.value.enabled("media_blob")
 })
+
+/** Whether this runtime can store blobs; without a local disk, media stay inline. */
+const supported = Effect.serviceOption(BlobStore.Service).pipe(
+  Effect.map((store) => Option.isSome(store) && store.value.supported),
+)
 
 /**
  * {@link Flag.enabled} for `media_blob` as `session`'s location configures it, where its media is written. Off when
@@ -271,6 +335,7 @@ export const enabled = Effect.gen(function* () {
 export const enabledFor = (instances: Instance.Interface, session: SessionSchema.Info): Effect.Effect<boolean> =>
   Flag.enabled("media_blob").pipe(
     instances.provide(session),
+    Effect.flatMap((on) => (on ? supported : Effect.succeed(false))),
     Effect.catchCause((cause) =>
       Cause.hasInterrupts(cause)
         ? Effect.failCause(Cause.fromReasons<never>(cause.reasons.filter(Cause.isInterruptReason)))
@@ -294,8 +359,11 @@ function take(pending: Pending, raw: Buffer, mime: string) {
   return SessionStored.ref(hash)
 }
 
+/** Text and folder listings are read inline anyway, and @-mentions add many of them, so they stay in the row. */
+const keptInline = new Set(["text/plain", "application/x-directory"])
+
 function fileRef(pending: Pending, file: SessionStored.File): SessionStored.File {
-  if (isFileRef(file)) return file
+  if (isFileRef(file) || keptInline.has(file.mime)) return file
   const { data, ...rest } = file
   return { ...rest, uri: take(pending, Buffer.from(data, "base64"), file.mime) }
 }
@@ -313,13 +381,25 @@ function toolPartRefs(pending: Pending, part: AssistantPart): AssistantPart {
   return { ...part, state: { ...part.state, content: map(content, (item) => toolRef(pending, item)) } }
 }
 
-/** Inserts blobs, keeping any that already exist. */
-export const save = Effect.fnUntraced(function* (
-  db: DatabaseService,
-  blobs: ReadonlyArray<typeof BlobTable.$inferInsert>,
-) {
-  for (const batch of DatabaseBatch.insertBatches(BlobTable, blobs))
-    yield* db.insert(BlobTable).values(batch).onConflictDoNothing().run().pipe(Effect.orDie)
+/**
+ * Makes sure each blob's bytes are on disk. Rows come later, when {@link recordRefs} links the owning message, so
+ * bytes no message keeps never get a row. Usually already staged before the transaction, which makes this a check.
+ */
+export const save = Effect.fnUntraced(function* (_db: DatabaseService, blobs: ReadonlyArray<Staged>) {
+  const store = yield* Effect.serviceOption(BlobStore.Service)
+  if (Option.isNone(store)) return yield* Effect.die(new Error("Session media need a blob store"))
+  yield* Effect.forEach(blobs, (blob) => store.value.stage(blob.data).pipe(Effect.orDie), { discard: true })
+})
+
+/**
+ * Writes an attachment's bytes under their hash before the prompt's transaction, so storing it there is only a check.
+ * Best effort: the transaction writes them itself when this didn't.
+ */
+export const stage = Effect.fnUntraced(function* (file: FileAttachment) {
+  if (keptInline.has(file.mime) || !(yield* enabled)) return
+  const store = yield* Effect.serviceOption(BlobStore.Service)
+  if (Option.isNone(store)) return
+  yield* store.value.stage(Buffer.from(file.data, "base64")).pipe(Effect.ignore)
 })
 
 /** {@link externalize} for a user message or pending inbox user payload. */
@@ -406,46 +486,94 @@ export const externalizeRow = Effect.fnUntraced(function* (db: DatabaseService, 
 
 /** Records that `owner` references each blob its stored row names, so release keeps them until it lets go. */
 export const recordRefs = Effect.fnUntraced(function* (db: DatabaseService, owner: Owner, data: Refs) {
-  yield* recordHashes(db, owner, hashesOf(data))
+  yield* recordHashes(db, owner, refsOf(data))
 })
 
 /**
- * {@link recordRefs} for the given hashes only, such as the blobs an import took out of its own inline data, so
- * refs it carried in can't keep or expose blobs it never held.
+ * {@link recordRefs} for the given refs only, such as the blobs an import took out of its own inline data, so
+ * refs it carried in can't keep or expose blobs it never held. Each session links to a blob row of its own for
+ * those bytes, which a fork or a delivered prompt creates without writing them again.
  */
 export const recordHashes = Effect.fnUntraced(function* (
   db: DatabaseService,
   owner: Owner,
-  hashes: ReadonlySet<string>,
+  refs: ReadonlyMap<string, RefInfo>,
 ) {
-  // A ref whose blob is already gone keeps nothing alive; reads render it as unavailable.
-  const found: Array<{ hash: string }> = []
-  for (const batch of DatabaseBatch.batches([...hashes], 1))
-    found.push(
-      ...(yield* db
-        .select({ hash: BlobTable.hash })
-        .from(BlobTable)
-        .where(inArray(BlobTable.hash, batch))
-        .all()
-        .pipe(Effect.orDie)),
-    )
-  const refs = found.map(({ hash }) => ({
-    session_id: owner.sessionID,
-    message_id: owner.messageID,
-    hash,
-    seq: owner.seq,
-  }))
+  const linked = yield* Effect.forEach([...refs], ([hash, info]) => blobFor(db, owner.sessionID, hash, info))
+  const rows = linked.flatMap((id) =>
+    id === undefined ? [] : [{ session_id: owner.sessionID, message_id: owner.messageID, blob_id: id, seq: owner.seq }],
+  )
   // The conflict update binds `seq` once more.
-  for (const batch of DatabaseBatch.insertBatches(BlobRefTable, refs, 1))
+  for (const batch of DatabaseBatch.insertBatches(BlobRefTable, rows, 1))
     yield* db
       .insert(BlobRefTable)
       .values(batch)
       .onConflictDoUpdate({
-        target: [BlobRefTable.session_id, BlobRefTable.message_id, BlobRefTable.hash],
+        target: [BlobRefTable.session_id, BlobRefTable.message_id, BlobRefTable.blob_id],
         set: { seq: owner.seq },
       })
       .run()
       .pipe(Effect.orDie)
+})
+
+/**
+ * The session's own blob row for these bytes: one a message of the session already links to, or a new one. A row
+ * no ref links to, such as a generated video with the same bytes, is never reused, so releasing refs can't remove it.
+ * Bytes whose file is gone get no row, and their refs read as unavailable.
+ */
+const blobFor = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  hash: string,
+  info: RefInfo,
+) {
+  const own = yield* db
+    .select({ id: BlobV2Table.id })
+    .from(BlobV2Table)
+    .where(and(eq(BlobV2Table.session_id, sessionID), eq(BlobV2Table.hash, hash), referenced))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  if (own) return own.id
+  const known = yield* db
+    .select({ bytes: BlobV2Table.bytes, width: BlobV2Table.width, height: BlobV2Table.height })
+    .from(BlobV2Table)
+    .where(eq(BlobV2Table.hash, hash))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  const store = yield* Effect.serviceOption(BlobStore.Service)
+  if (Option.isNone(store)) return undefined
+  const size =
+    known?.bytes ??
+    (yield* Effect.promise(() =>
+      stat(store.value.path(hash)).then(
+        (file) => file.size,
+        () => undefined,
+      ),
+    ))
+  if (size === undefined) return undefined
+  const now = Date.now()
+  const id = BlobStore.ID.create()
+  yield* db
+    .insert(BlobV2Table)
+    .values({
+      id,
+      session_id: sessionID,
+      hash,
+      mime: info.mime,
+      bytes: size,
+      name: info.name ?? null,
+      width: known?.width ?? null,
+      height: known?.height ?? null,
+      duration_ms: null,
+      metadata: null,
+      time_created: now,
+      time_updated: now,
+    })
+    .run()
+    .pipe(Effect.orDie)
+  return id
 })
 
 /** Records the refs a rewritten message names and releases the ones it no longer does. */
@@ -455,39 +583,53 @@ export const syncRefs = Effect.fnUntraced(function* (db: DatabaseService, owner:
   const own = [eq(BlobRefTable.session_id, owner.sessionID), eq(BlobRefTable.message_id, owner.messageID)] as const
   if (present.size === 0) return yield* release(db, ...own)
   const stale = (yield* db
-    .select({ hash: BlobRefTable.hash })
+    .select({ id: BlobRefTable.blob_id, hash: BlobV2Table.hash })
     .from(BlobRefTable)
+    .innerJoin(BlobV2Table, eq(BlobV2Table.id, BlobRefTable.blob_id))
     .where(and(...own))
     .all()
-    .pipe(Effect.orDie)).flatMap((ref) => (present.has(ref.hash) ? [] : [ref.hash]))
+    .pipe(Effect.orDie)).flatMap((ref) => (present.has(ref.hash) ? [] : [ref.id]))
   for (const batch of DatabaseBatch.batches(stale, 1, own.length))
-    yield* release(db, ...own, inArray(BlobRefTable.hash, batch))
+    yield* release(db, ...own, inArray(BlobRefTable.blob_id, batch))
 })
 
-/** Deletes the matching refs, then every blob among theirs that no ref names anymore. */
+/**
+ * Deletes the matching refs, then every blob row among theirs that no ref names anymore. Their files are left to the
+ * blob store to remove after this transaction, which may still roll back.
+ */
 const release = Effect.fnUntraced(function* (db: DatabaseService, ...where: readonly [SQL, ...SQL[]]) {
   const released = yield* db
     .delete(BlobRefTable)
     .where(and(...where))
-    .returning({ hash: BlobRefTable.hash })
+    .returning({ id: BlobRefTable.blob_id })
     .all()
     .pipe(Effect.orDie)
-  for (const batch of DatabaseBatch.batches([...new Set(released.map((ref) => ref.hash))], 1))
+  for (const batch of DatabaseBatch.batches([...new Set(released.map((ref) => ref.id))], 1))
     yield* db
-      .delete(BlobTable)
+      .delete(BlobV2Table)
       .where(
         and(
-          inArray(BlobTable.hash, batch),
+          inArray(BlobV2Table.id, batch),
           notExists(
             db
               .select({ one: sql`1` })
               .from(BlobRefTable)
-              .where(eq(BlobRefTable.hash, BlobTable.hash)),
+              .where(eq(BlobRefTable.blob_id, BlobV2Table.id)),
           ),
         ),
       )
-      .run()
-      .pipe(Effect.orDie)
+      .returning({ hash: BlobV2Table.hash })
+      .all()
+      .pipe(
+        Effect.orDie,
+        Effect.flatMap((removed) =>
+          Effect.serviceOption(BlobStore.Service).pipe(
+            Effect.flatMap((store) =>
+              Option.isSome(store) ? store.value.release(removed.map((row) => row.hash)) : Effect.void,
+            ),
+          ),
+        ),
+      )
 })
 
 /** Releases the blobs a removed message or cancelled inbox row referenced. */
@@ -501,3 +643,65 @@ export const releaseFrom = (db: DatabaseService, sessionID: SessionSchema.ID, se
 /** Releases every blob a deleted session referenced. */
 export const releaseSession = (db: DatabaseService, sessionID: SessionSchema.ID) =>
   release(db, eq(BlobRefTable.session_id, sessionID))
+
+const EXTENSIONS: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "application/pdf": ".pdf",
+}
+
+/** The file name a copy is saved under: the attachment's own name without folders, or one from its type. */
+function copyName(file: FileAttachment) {
+  const name = file.name === undefined ? "" : path.basename(file.name.replaceAll("\\", "/")).replace(/[\u0000-\u001f]/g, "")
+  if (name !== "" && name !== "." && name !== "..") return name
+  return `attachment${EXTENSIONS[file.mime] ?? ""}`
+}
+
+/**
+ * A copy of each attachment the user sent as bytes, which the agent's tools can open: `<tmp>/attachments/<session>/
+ * <digest>/<name>`. The shared blob file is never handed out, since editing it in place would change those bytes for
+ * every session. The path follows the bytes, so it's the same on every step and the copy is written only once.
+ */
+export const attachmentPaths = Effect.fnUntraced(function* (input: {
+  /** The server's temporary folder. */
+  readonly tmp: string
+  readonly sessionID: SessionSchema.ID
+  readonly messages: ReadonlyArray<SessionMessage.Info>
+}) {
+  const paths = new Map<FileAttachment, string>()
+  const files = input.messages.flatMap((message) =>
+    message.type === "user"
+      ? (message.files ?? []).filter(
+          (file): file is FileAttachment => "data" in file && file.source.type === "inline" && !keptInline.has(file.mime),
+        )
+      : [],
+  )
+  yield* Effect.forEach(
+    files,
+    (file) => {
+      // Hashing the base64 text avoids decoding every attachment on every step; only a missing copy is decoded.
+      const digest = createHash("sha256").update(file.data).digest("hex").slice(0, 16)
+      const target = path.join(input.tmp, "attachments", input.sessionID, digest, copyName(file))
+      return Effect.promise(async () => {
+        const present = await stat(target).then(
+          () => true,
+          () => false,
+        )
+        if (!present) {
+          await mkdir(path.dirname(target), { recursive: true })
+          const part = `${target}.${digest}.part`
+          await writeFile(part, Buffer.from(file.data, "base64"), { mode: 0o600 })
+          await rename(part, target)
+        }
+        return target
+      }).pipe(
+        Effect.map((saved) => paths.set(file, saved)),
+        Effect.catchCause((cause) => Effect.logWarning("could not save an attachment copy", { cause })),
+      )
+    },
+    { concurrency: 4, discard: true },
+  )
+  return paths
+})

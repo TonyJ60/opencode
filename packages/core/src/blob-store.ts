@@ -8,7 +8,7 @@ import { BlobStore } from "@opencode/schema/blob-store"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
-import { Context, Effect, Layer, Schema, Stream } from "effect"
+import { Context, Duration, Effect, Layer, Option, Schedule, Schema, Stream } from "effect"
 import { Database } from "./database/database.js"
 import type { SessionSchema } from "./session/schema.js"
 import { BlobV2Table } from "./blob-store/sql.js"
@@ -38,6 +38,9 @@ export class UnavailableError extends Schema.TaggedError<UnavailableError>()("Bl
 /** Every blob is a file here, named by the SHA-256 of its bytes and shared by blobs with the same bytes; the table holds what's known about each blob. */
 export const DIRECTORY = "blobs"
 const LIST_LIMIT = 50
+const PART_AGE = Duration.days(1)
+const SWEEP_INTERVAL = Duration.hours(1)
+const RECLAIM_INTERVAL = Duration.seconds(5)
 
 export interface WriteOptions {
   readonly sessionID?: SessionSchema.ID
@@ -52,6 +55,20 @@ export interface Range {
 }
 
 export interface Interface {
+  /** False where blobs can't be stored, such as a Durable Object with no local disk. */
+  readonly supported: boolean
+  /** Where the bytes with this hash live. Shared by every blob with them, so never hand it out to be edited. */
+  readonly path: (hash: string) => string
+  /**
+   * Makes sure the bytes are on disk under their hash and returns it, without adding a blob. Session media stage their
+   * bytes this way before the transaction that adds their row, so the write lock is never held for file writes.
+   */
+  readonly stage: (bytes: Uint8Array) => Effect.Effect<string, UnavailableError>
+  /**
+   * Hands over hashes whose rows were deleted inside a transaction that may still roll back. Each file goes shortly
+   * after, once a fresh transaction finds no row with its hash.
+   */
+  readonly release: (hashes: Iterable<string>) => Effect.Effect<void>
   /** Stores the stream as a new blob, flushed before it returns. A failed write leaves no blob. */
   readonly write: <E>(
     stream: Stream.Stream<Uint8Array, E>,
@@ -259,6 +276,76 @@ const layer = Layer.effect(
       return toInfo(row)
     })
 
+    const stage = Effect.fn("BlobStore.stage")(function* (bytes: Uint8Array) {
+      const hash = createHash("sha256").update(bytes).digest("hex")
+      if (yield* fs.exists(file(hash)).pipe(Effect.orElseSucceed(() => false))) return hash
+      const part = path.join(directory, ID.create() + ".part")
+      const unavailable = (cause: unknown) =>
+        new UnavailableError({ message: `Could not store blob bytes ${hash}: ${String(cause)}` })
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(directory, { recursive: true }).pipe(Effect.mapError(unavailable))
+          const handle = yield* fs.open(part, { flag: "w", mode: 0o600 }).pipe(Effect.mapError(unavailable))
+          yield* handle.writeAll(bytes).pipe(Effect.mapError(unavailable))
+          yield* handle.sync.pipe(Effect.mapError(unavailable))
+        }),
+      ).pipe(Effect.onError(() => fs.remove(part, { force: true }).pipe(Effect.ignore)))
+      yield* fs.rename(part, file(hash)).pipe(Effect.mapError(unavailable))
+      return hash
+    })
+
+    // Session media delete their rows inside larger transactions that may still roll back, so they hand the hashes
+    // here and the files go after: each in its own write transaction that rechecks no row names it, so a write
+    // committing a row with those bytes can't race it. Only hashes released here are touched, never the whole folder,
+    // since other databases in the same data folder may use files this one doesn't know.
+    const released = new Set<string>()
+    const release = (hashes: Iterable<string>) =>
+      Effect.sync(() => {
+        for (const hash of hashes) released.add(hash)
+      })
+    const reclaim = Effect.gen(function* () {
+      const hashes = [...released]
+      released.clear()
+      yield* Effect.forEach(
+        hashes,
+        (hash) =>
+          db
+            .transaction((tx) =>
+              Effect.gen(function* () {
+                const named = yield* tx
+                  .select({ id: BlobV2Table.id })
+                  .from(BlobV2Table)
+                  .where(eq(BlobV2Table.hash, hash))
+                  .limit(1)
+                  .get()
+                if (named === undefined) yield* fs.remove(file(hash), { force: true }).pipe(Effect.ignore)
+              }),
+            )
+            .pipe(Effect.ignore),
+        { discard: true },
+      )
+    })
+    yield* reclaim.pipe(Effect.repeat(Schedule.spaced(RECLAIM_INTERVAL)), Effect.forkScoped)
+    yield* Effect.addFinalizer(() => reclaim)
+
+    // A write that died midway leaves its `.part` file; one a day old is no longer being written.
+    const sweepParts = Effect.gen(function* () {
+      const names = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => [] as string[]))
+      const cutoff = Date.now() - Duration.toMillis(PART_AGE)
+      yield* Effect.forEach(
+        names.filter((name) => name.endsWith(".part")),
+        (name) =>
+          Effect.gen(function* () {
+            const info = yield* fs.stat(path.join(directory, name)).pipe(Effect.option)
+            const mtime = Option.flatMap(info, (stat) => stat.mtime)
+            if (Option.isSome(mtime) && mtime.value.getTime() < cutoff)
+              yield* fs.remove(path.join(directory, name), { force: true }).pipe(Effect.ignore)
+          }),
+        { discard: true },
+      )
+    })
+    yield* sweepParts.pipe(Effect.repeat(Schedule.spaced(SWEEP_INTERVAL)), Effect.forkScoped)
+
     const write = <E>(stream: Stream.Stream<Uint8Array, E>, options: WriteOptions = {}) =>
       Effect.suspend(() => {
         const id = ID.create()
@@ -267,7 +354,7 @@ const layer = Layer.effect(
         )
       }).pipe(Effect.withSpan("BlobStore.write"))
 
-    return Service.of({ write, get, list, content, update, remove })
+    return Service.of({ supported: true, path: file, stage, release, write, get, list, content, update, remove })
   }),
 )
 
@@ -296,6 +383,10 @@ function toInfo(row: Row): Info {
 export const unsupportedLayer = Layer.succeed(
   Service,
   Service.of({
+    supported: false,
+    path: () => "",
+    stage: () => Effect.fail(new UnavailableError({ message: "Blob storage is not supported in this runtime" })),
+    release: () => Effect.void,
     write: () => Effect.fail(new UnavailableError({ message: "Blob storage is not supported in this runtime" })),
     get: (id) => Effect.fail(new NotFoundError({ id, message: `Blob not found: ${id}` })),
     list: () => Effect.succeed({ data: [], cursor: {} }),

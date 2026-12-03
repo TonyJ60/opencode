@@ -104,6 +104,8 @@ const layer = Layer.effect(
             location: input.location,
             subpath,
           }))
+        // Staged before the transaction, so its write lock isn't held while every file is written.
+        if (media) yield* Effect.forEach(split, (row) => SessionBlob.save(db, row.blobs), { discard: true })
         yield* bus
           .publish(
             SessionEvent.Created,
@@ -139,7 +141,7 @@ const layer = Layer.effect(
                           SessionBlob.recordHashes(
                             db,
                             { sessionID, messageID: message.id, seq: message.seq },
-                            new Set(split[i]!.blobs.map((blob) => blob.hash)),
+                            new Map(split[i]!.blobs.map((blob) => [blob.hash, { mime: blob.mime }])),
                           ),
                         { discard: true },
                       )

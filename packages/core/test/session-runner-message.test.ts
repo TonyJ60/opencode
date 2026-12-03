@@ -381,6 +381,62 @@ Earlier work
     ])
   })
 
+  test("tells the model where a pasted attachment's copy is saved, and offers types it can't view as files", () => {
+    const image = FileAttachment.make({
+      data: Base64.make("aGVsbG8="),
+      mime: "image/png",
+      source: { type: "inline" },
+      name: "cat.png",
+    })
+    const sheet = FileAttachment.make({
+      data: Base64.make("aGVsbG8="),
+      mime: "application/vnd.ms-excel",
+      source: { type: "inline" },
+      name: "data.xls",
+    })
+    const message = SessionMessage.User.make({
+      id: id("pasted"),
+      type: "user",
+      text: "Look",
+      files: [image, sheet],
+      time: { created },
+    })
+    // Keyed by the attachments the message holds, as the runner passes them.
+    const [held, heldSheet] = message.files as FileAttachment[]
+    const paths = new Map([
+      [held!, "/tmp/attachments/ses/abc/cat.png"],
+      [heldSheet!, "/tmp/attachments/ses/def/data.xls"],
+    ])
+
+    expect(toLLMMessages([message], model, undefined, paths)).toEqual([
+      Message.make({
+        id: id("pasted"),
+        role: "user",
+        content: [
+          TextPart.make("Look"),
+          TextPart.make(
+            'The attached file "cat.png" is also saved at "/tmp/attachments/ses/abc/cat.png". Use this path when a task needs the file itself, for example to edit or copy it.',
+          ),
+          { type: "media", media: Media.base64(Base64.make("aGVsbG8="), "image/png"), filename: "cat.png" },
+          TextPart.make(
+            'Attached file "data.xls" (application/vnd.ms-excel) is saved at "/tmp/attachments/ses/def/data.xls".',
+          ),
+        ],
+      }),
+    ])
+    // Without a copy, nothing changes: the image alone, and a type the model can't view is left out.
+    expect(toLLMMessages([message], model)).toEqual([
+      Message.make({
+        id: id("pasted"),
+        role: "user",
+        content: [
+          TextPart.make("Look"),
+          { type: "media", media: Media.base64(Base64.make("aGVsbG8="), "image/png"), filename: "cat.png" },
+        ],
+      }),
+    ])
+  })
+
   test("does not inject skill content for reference-only attachments", () => {
     const messages = toLLMMessages(
       [

@@ -1,7 +1,9 @@
-import { blob, sqliteTable, text, integer, index, primaryKey, real, uniqueIndex } from "drizzle-orm/sqlite-core"
+import { sqliteTable, text, integer, index, primaryKey, real, uniqueIndex } from "drizzle-orm/sqlite-core"
 import { sql } from "drizzle-orm"
 import { directoryColumn, pathColumn } from "../database/path.js"
 import { ProjectTable } from "../project/sql.js"
+import { BlobV2Table } from "../blob-store/sql.js"
+import type { BlobStore } from "@opencode/schema/blob-store"
 import type { SessionMessage } from "./message.js"
 import type { SessionInbox } from "./inbox.js"
 import type { Agent } from "@opencode/schema/agent"
@@ -183,18 +185,10 @@ export const InstructionStateTable = sqliteTable("instruction_state", {
   current_values: text({ mode: "json" }).notNull().$type<Instruction.Values>(),
 })
 
-export const BlobTable = sqliteTable("blob", {
-  hash: text().primaryKey(),
-  mime: text().notNull(),
-  bytes: integer().notNull(),
-  width: integer(),
-  height: integer(),
-  data: blob({ mode: "buffer" }).notNull(),
-  time_created: integer()
-    .notNull()
-    .$default(() => Date.now()),
-})
-
+/**
+ * Which message or pending inbox row uses which blob, so a blob a session's media no longer needs can go. A paste's
+ * message keeps a `media:<hash>` ref; this links it to the session's `blob_v2` row with those bytes.
+ */
 export const BlobRefTable = sqliteTable(
   "blob_ref",
   {
@@ -203,14 +197,15 @@ export const BlobRefTable = sqliteTable(
       .notNull()
       .references(() => SessionTable.id, { onDelete: "cascade" }),
     message_id: text().$type<SessionMessage.ID>().notNull(),
-    hash: text()
+    blob_id: text()
+      .$type<BlobStore.ID>()
       .notNull()
-      .references(() => BlobTable.hash, { onDelete: "cascade" }),
+      .references(() => BlobV2Table.id, { onDelete: "cascade" }),
     seq: integer().notNull(),
   },
   (table) => [
-    primaryKey({ columns: [table.session_id, table.message_id, table.hash] }),
-    index("blob_ref_hash_idx").on(table.hash),
+    primaryKey({ columns: [table.session_id, table.message_id, table.blob_id] }),
+    index("blob_ref_blob_idx").on(table.blob_id),
     index("blob_ref_session_seq_idx").on(table.session_id, table.seq),
   ],
 )
