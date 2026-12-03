@@ -18,11 +18,11 @@ import {
   ROW_ACTIONS,
   ROW_DETAILS,
   ROW_ITEMS,
-  ROWS_PER_GROUP,
   SHOW_COUNTS,
   TAB_POSITIONS,
   type NavigationSettings,
-} from "@/shell/navigation/contract"
+} from "@/shell/navigation/model"
+import { normalizeLayout } from "@/shell/navigation/row-layout"
 
 export type Settings = typeof settingsSchema.Type
 
@@ -217,7 +217,6 @@ const navigationSchema = Persistence.struct({
     }),
   ),
   show: Persistence.optional(Schema.Literals(SHOW_COUNTS)),
-  rowsPerGroup: Persistence.optional(Schema.Literals(ROWS_PER_GROUP)),
   rowActions: Persistence.optional(Persistence.array(Schema.Literals(ROW_ACTIONS))),
   subagents: Persistence.optional(Schema.Boolean),
   archived: Persistence.optional(Schema.Boolean),
@@ -416,9 +415,8 @@ export function resolveNavigation(stored: Settings["navigation"]): NavigationSet
     tabPosition: stored?.tabPosition ?? DEFAULT_NAVIGATION.tabPosition,
     groupBy: stored?.groupBy ?? DEFAULT_NAVIGATION.groupBy,
     rowDetails: stored?.rowDetails ?? DEFAULT_NAVIGATION.rowDetails,
-    rowLayout: stored?.rowLayout,
+    rowLayout: stored?.rowLayout && normalizeLayout(stored.rowLayout),
     show: stored?.show ?? DEFAULT_NAVIGATION.show,
-    rowsPerGroup: stored?.rowsPerGroup ?? DEFAULT_NAVIGATION.rowsPerGroup,
     rowActions: ROW_ACTIONS.filter((action) => rowActions.includes(action)).slice(0, MAX_ROW_ACTIONS),
     subagents: stored?.subagents ?? DEFAULT_NAVIGATION.subagents,
     archived: stored?.archived ?? DEFAULT_NAVIGATION.archived,
@@ -446,7 +444,11 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
   name: "Settings",
   gate: false,
   init: () => {
-    const [store, setStore, , ready] = persisted({ key: "settings.v3", sync: true }, settingsPersistence, defaultSettings)
+    const [store, setStore, , ready] = persisted(
+      { key: "settings.v3", sync: true },
+      settingsPersistence,
+      defaultSettings,
+    )
 
     const prototypes = recentSessionsAvailable(usePlatform().platform, import.meta.env.VITE_OPENCODE_CHANNEL)
 
